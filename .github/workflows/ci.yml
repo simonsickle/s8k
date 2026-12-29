@@ -1,0 +1,52 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Format, tidy, vet
+        run: |
+          test -z "$(gofmt -l .)" || { gofmt -d .; exit 1; }
+          go mod tidy -diff
+          go vet ./...
+      - run: go test -race ./...
+      - name: Builds everywhere it claims to
+        run: |
+          for t in linux/amd64 linux/arm64 darwin/arm64; do
+            echo "$t"; CGO_ENABLED=0 GOOS=${t%/*} GOARCH=${t#*/} go build -o /dev/null ./cmd/s8k
+          done
+
+  # A real systemd, a real Docker and the real kubectl, all on one computer.
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o s8k ./cmd/s8k
+      - run: sudo ./s8k install
+      - run: sudo env KUBECTL=kubectl KUBECONFIG=/var/lib/s8k/kubeconfig hack/e2e.sh
+      - name: Upgrade and uninstall
+        run: |
+          sudo ltcebuk apply -f examples/shop.yaml
+          sudo ltcebuk -n shop rollout status deploy/web --timeout=60s
+          before=$(sudo docker ps -q --filter label=s8k.dev/container=nginx)
+          sudo ./s8k install
+          test -n "$before" && test "$before" = "$(sudo docker ps -q --filter label=s8k.dev/container=nginx)"
+          sudo s8k uninstall --purge
+          test ! -e /var/lib/s8k && test ! -e /usr/local/bin/s8k
+          test -z "$(sudo docker ps -aq --filter label=s8k.dev/instance)"
+      - if: failure()
+        run: sudo journalctl -u s8k --no-pager -o cat | tail -200
